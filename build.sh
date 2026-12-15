@@ -56,7 +56,7 @@ nvcc -ptx -arch=compute_"$TOPAR" -Wno-deprecated-gpu-targets -allow-unsupported-
 python3 gen_header.py
 
 echo "[*] 编译宿主程序..."
-g++ -O2 -std=c++17 gpustress.cpp kernels_data.cpp -o gpustress -ldl -lpthread
+g++ -O2 -std=c++17 gpustress.cpp gfx3d.cpp kernels_data.cpp -o gpustress -ldl -lpthread
 
 echo
 echo "[ok] 生成 ./gpustress"

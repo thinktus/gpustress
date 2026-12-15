@@ -50,6 +50,10 @@
  * reference and the card must apply byte-for-byte the same rounding rules. */
 #include "lowp.h"
 
+/* The 3D mode is pure graphics (Direct3D 11) and never touches CUDA; it only
+ * borrows the card name to pick the matching adapter. */
+#include "gfx3d.h"
+
 /* 16-byte vector, same layout as the CUDA type. Only used for sizing and
  * pointer arithmetic here -- the copy kernel sees the real definition. */
 struct alignas(16) uint4 { unsigned x, y, z, w; };
@@ -79,9 +83,17 @@ struct Opt {
     /* stress  - FMA/INT64/bandwidth burn-in with CPU verification (default)
      * memtest - VRAM cell test, classic patterns, reports bad addresses
      * fill    - write-only VRAM saturation (max memory pressure, no verify)
-     * bench   - short run, reports peak (best-case) numbers instead of averages */
+     * bench   - short run, reports peak (best-case) numbers instead of averages
+     * gfx     - Direct3D 11 raster load, the only one that moves Task Manager's
+     *           "3D" engine (CUDA kernels are scheduled on the compute engine) */
     std::string mode = "stress";
     std::string csv, json;
+
+    /* gfx mode */
+    int  gfx_w = 1920, gfx_h = 1080;
+    int  gfx_iters = 0, gfx_passes = 0;   /* 0 = let the controller find the load */
+    bool gfx_window = false;
+    bool no_3d = false;                   /* --no-3d: no Direct3D companion in stress */
 };
 
 /* Which cards have full-rate FP64? Only the compute parts do: A100/H100/H200/B200
@@ -668,6 +680,20 @@ struct GpuResult {
     double plimit_min = -1, plimit_max = -1;   /* observed span of the enforced limit */
     int min_clock = 1 << 30, max_clock = 0;
     int thr_thermal = 0, thr_power = 0, samples = 0;
+
+    /* gfx (Direct3D 11) */
+    unsigned long long gfx_frames = 0;
+    double gfx_fps = 0, gfx_ms = 0, gfx_gpix = 0;
+    int    gfx_w = 0, gfx_h = 0, gfx_passes = 0, gfx_iters = 0;
+    long long gfx_verify_runs = 0, gfx_verify_bad = 0;
+    std::string gfx_adapter;
+
+    /* Direct3D companion load that runs alongside stress mode */
+    bool    comp3d = false;
+    double  comp3d_fps = 0, comp3d_ms = 0, comp3d_gpix = 0;
+    int     comp3d_passes = 0, comp3d_iters = 0;
+    long long comp3d_verify_bad = 0;
+    std::string comp3d_err;
 };
 
 struct MonState {
@@ -1055,10 +1081,100 @@ static void run_fill(int idx, const Opt &o, GpuResult &res, nvmlDevice_t nvdev)
     res.samples     = mon.samples;
 }
 
+/* ---------------------------------------------------------------- 3D graphics
+ *
+ * Everything else in this file is CUDA, and on WDDM that lands on the compute
+ * engine. Task Manager draws the 3D engine by default, which is why a fully
+ * saturated CUDA burn-in can still read "3D 30%". This mode submits real
+ * raster work instead, so that counter is the one that moves.
+ *
+ * No CUDA context is created here on purpose: a context would compete with the
+ * graphics queue we are trying to keep busy. Only the device name is read, and
+ * that needs no context. */
+struct GfxTickCtx {
+    int         idx;
+    nvmlDevice_t dev;
+    bool        monitor;
+    MonState    mon;
+    double      t0;
+};
+
+static void gfx_tick(void *user, const GfxStats &st)
+{
+    GfxTickCtx *c = (GfxTickCtx *)user;
+    if (c->monitor) mon_sample(c->dev, c->mon);
+    say("[%3.0fs][%d] gfx %.1f fps  %.1f ms/frame  %dx%d x%d pass  iters %d"
+        "  %.2f Gpix/s  %.0f C  %.0f W\n",
+        now_s() - c->t0, c->idx, st.fps, st.avg_ms, st.width, st.height,
+        st.passes, st.iters, st.gpix_s,
+        c->mon.peak_temp >= 0 ? c->mon.peak_temp : 0.0,
+        c->mon.peak_power >= 0 ? c->mon.peak_power : 0.0);
+}
+
+static void run_gfx(int idx, const Opt &o, GpuResult &res, nvmlDevice_t nvdev)
+{
+    res.mode = "gfx";
+
+    cudaDeviceProp prop{};
+    cudaError_t ce = cudaGetDeviceProperties(&prop, idx);
+    if (ce != cudaSuccess) {
+        res.errmsg = std::string("cudaGetDeviceProperties: ") + cu_err(ce);
+        return;
+    }
+    res.name = prop.name; res.cc_major = prop.major; res.cc_minor = prop.minor;
+    res.sm = prop.multiProcessorCount; res.mem_total = prop.totalGlobalMem;
+
+    std::string why;
+    if (!gfx3d_available(why)) { res.errmsg = why; return; }
+
+    GfxOptions go;
+    go.width  = o.gfx_w;
+    go.height = o.gfx_h;
+    go.iters  = o.gfx_iters;
+    go.passes = o.gfx_passes;
+    go.window = o.gfx_window;
+    go.name_hint = prop.name;
+    go.ordinal   = idx;
+    go.max_seconds = (double)o.time_sec;
+
+    say("  [%d] 3D graphics test: %dx%d, load auto%s\n",
+        idx, go.width, go.height,
+        (o.gfx_iters > 0 && o.gfx_passes > 0) ? " (fixed)" : "");
+
+    GfxTickCtx tc;
+    tc.idx = idx; tc.dev = nvdev; tc.monitor = o.monitor; tc.t0 = now_s();
+
+    GfxStats st;
+    bool ok = gfx3d_run(go, &g_stop, gfx_tick, &tc, st);
+
+    res.elapsed = st.elapsed;
+    res.gfx_frames = st.frames;
+    res.gfx_fps  = st.fps;
+    res.gfx_ms   = st.avg_ms;
+    res.gfx_gpix = st.gpix_s;
+    res.gfx_w = st.width; res.gfx_h = st.height;
+    res.gfx_passes = st.max_passes; res.gfx_iters = st.max_iters;
+    res.gfx_verify_runs = st.verify_runs;
+    res.gfx_verify_bad  = st.verify_bad;
+    res.gfx_adapter = st.adapter;
+
+    if (!st.errmsg.empty()) res.errmsg = st.errmsg;
+    res.err = st.verify_bad;
+    res.ok  = ok && st.verify_bad == 0 && st.frames > 0;
+
+    res.peak_temp   = tc.mon.peak_temp;   res.peak_power = tc.mon.peak_power;
+    res.plimit_min  = tc.mon.plimit_min;  res.plimit_max = tc.mon.plimit_max;
+    res.min_clock   = (tc.mon.min_clock == (1 << 30)) ? 0 : tc.mon.min_clock;
+    res.max_clock   = tc.mon.max_clock;
+    res.thr_thermal = tc.mon.thr_thermal; res.thr_power = tc.mon.thr_power;
+    res.samples     = tc.mon.samples;
+}
+
 static void run_gpu(int idx, const Opt &o, GpuResult &res, nvmlDevice_t nvdev)
 {
     if (o.mode == "memtest") { run_memtest(idx, o, res, nvdev); return; }
     if (o.mode == "fill")    { run_fill(idx, o, res, nvdev);    return; }
+    if (o.mode == "gfx")     { run_gfx(idx, o, res, nvdev);     return; }
 
     res.mode = o.mode;
 
@@ -1265,6 +1381,38 @@ static void run_gpu(int idx, const Opt &o, GpuResult &res, nvmlDevice_t nvdev)
         }
     }
 
+    /* Direct3D companion. CUDA kernels are scheduled on the compute engine, so
+     * Windows Task Manager's default GPU graph ("3D") barely moves during a
+     * pure compute burn-in (about 30 % on a GTX 1070) even when the card is
+     * fully loaded. Running a real Direct3D 11 raster load alongside the
+     * compute loads keeps the 3D engine busy too, without changing what the
+     * compute verification checks. It only runs in stress mode (bench needs
+     * clean peak numbers); --no-3d turns it off. */
+    std::atomic<bool> comp3d_stop{false};
+    std::thread comp3d_th;
+    GfxStats comp3d_stats;
+    if (o.mode == "stress" && !o.no_3d) {
+        std::string why;
+        if (gfx3d_available(why)) {
+            GfxOptions go;
+            go.width = o.gfx_w; go.height = o.gfx_h;
+            go.iters = 0; go.passes = 0;        /* adaptive */
+            go.window = false;
+            go.name_hint = prop.name;
+            go.ordinal = idx;
+            go.max_seconds = 0;                 /* stopped by comp3d_stop */
+            say("  [%d] 3D companion: Direct3D 11 load runs alongside the compute loads"
+                " (keeps Task Manager 3D busy); --no-3d disables\n", idx);
+            comp3d_th = std::thread([&comp3d_stats, &comp3d_stop, go]() {
+                GfxStats st;
+                gfx3d_run(go, &comp3d_stop, nullptr, nullptr, st);
+                comp3d_stats = st;
+            });
+        } else {
+            say("  [%d] 3D companion off: %s\n", idx, why.c_str());
+        }
+    }
+
     while (!g_stop.load()) {
         double el = now_s() - t_start;
         if (o.time_sec > 0 && el >= o.time_sec) break;
@@ -1454,6 +1602,28 @@ static void run_gpu(int idx, const Opt &o, GpuResult &res, nvmlDevice_t nvdev)
         }
     }
 
+    /* stop the Direct3D companion and collect what it did */
+    if (comp3d_th.joinable()) {
+        comp3d_stop.store(true);
+        comp3d_th.join();
+        res.comp3d = true;
+        res.comp3d_fps = comp3d_stats.fps;
+        res.comp3d_ms = comp3d_stats.avg_ms;
+        res.comp3d_gpix = comp3d_stats.gpix_s;
+        res.comp3d_passes = comp3d_stats.max_passes;
+        res.comp3d_iters = comp3d_stats.max_iters;
+        res.comp3d_verify_bad = comp3d_stats.verify_bad;
+        res.comp3d_err = comp3d_stats.errmsg;
+        if (!comp3d_stats.errmsg.empty())
+            say("  [%d] 3D companion warning: %s\n", idx, comp3d_stats.errmsg.c_str());
+        else
+            say("  [%d] 3D companion done: %llu frames, %.1f fps, %.1f ms/frame,"
+                " %d pass x %d iters, %.2f Gpix/s, signature bad %lld\n",
+                idx, comp3d_stats.frames, comp3d_stats.fps, comp3d_stats.avg_ms,
+                comp3d_stats.max_passes, comp3d_stats.max_iters, comp3d_stats.gpix_s,
+                comp3d_stats.verify_bad);
+    }
+
     /* drain the verify queue before we read the counters (and before the buffers
      * this GPU used are handed back) */
     ver.finish();
@@ -1523,6 +1693,14 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
             if (r.has_first_bad)
                 say("      first bad word at buffer offset %.0f (word %llu)\n",
                     (double)r.first_bad * 8.0, r.first_bad);
+        } else if (r.mode == "gfx") {
+            say("      %.1fs  |  %llu frames  |  %.1f fps  |  %.1f ms/frame"
+                "  |  %dx%d, %d pass x %d iters  |  %.2f Gpix/s\n",
+                r.elapsed, r.gfx_frames, r.gfx_fps, r.gfx_ms,
+                r.gfx_w, r.gfx_h, r.gfx_passes, r.gfx_iters, r.gfx_gpix);
+            say("      signature check: %lld read-back(s), %lld mismatching pixel(s)"
+                "  |  adapter %s\n",
+                r.gfx_verify_runs, r.gfx_verify_bad, r.gfx_adapter.c_str());
         } else if (r.mode == "bench") {
             say("      %.1fs  |  peak FP32 %.2f TFLOPS  |  FP64 %.2f  |  INT64 %.1f GIOPS"
                 "  |  BW %.2f TB/s\n",
@@ -1557,6 +1735,15 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
         }
         if (r.fp64_skipped)
             say("      fp64 skipped (1/64 rate on this card; --fp64 forces it)\n");
+        if (r.comp3d) {
+            if (!r.comp3d_err.empty())
+                say("      3D companion FAILED: %s\n", r.comp3d_err.c_str());
+            else
+                say("      3D companion: %.1f fps  |  %.1f ms/frame  |  %d pass x %d iters"
+                    "  |  %.2f Gpix/s  |  signature bad %lld\n",
+                    r.comp3d_fps, r.comp3d_ms, r.comp3d_passes, r.comp3d_iters,
+                    r.comp3d_gpix, r.comp3d_verify_bad);
+        }
         if (r.samples > 0) {
             /* "max power" is the highest instantaneous reading of THIS run, and the
              * cap is the one enforced during THIS run - it is not the card's spec
@@ -1587,7 +1774,9 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
                        "power_limit_min_w,min_clock_mhz,max_clock_mhz,thermal_throttle,"
                        "power_throttle,samples,verdict,errmsg,"
                        "mode,mem_bad_words,best_fp32_tflops,best_fp64_tflops,best_int64_gops,"
-                       "tflops_fp16,tflops_bf16,tflops_tf32,tflops_fp8,tops_int8,tops_int4\n");
+                       "tflops_fp16,tflops_bf16,tflops_tf32,tflops_fp8,tops_int8,tops_int4,"
+                       "gfx_frames,gfx_fps,gfx_frame_ms,gfx_res,gfx_passes,gfx_iters,"
+                       "gfx_gpix_s,gfx_verify_runs,gfx_verify_bad\n");
             for (const auto &r : rs) {
                 /* -1 = this load was not part of the run (--loads), same convention
                  * the narrow formats already use */
@@ -1597,7 +1786,8 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
                 fprintf(f, "%d,\"%s\",%d%d,%d,%.0f,%.1f,%.4f,%.4f,%.2f,%.1f,%lld,%.0f,%.0f,"
                            "%.0f,%.0f,%d,%d,%d,%d,%d,%s,\"%s\","
                            "%s,%lld,%.4f,%.4f,%.2f,"
-                           "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+                           "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
+                           "%llu,%.2f,%.2f,%dx%d,%d,%d,%.2f,%lld,%lld\n",
                         r.index, r.name.c_str(), r.cc_major, r.cc_minor, r.sm,
                         (double)r.mem_total / 1048576.0, r.elapsed, t32, t64,
                         gi, r.bw_gbs, r.err, r.peak_temp, r.peak_power, r.plimit_max,
@@ -1610,7 +1800,10 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
                         r.ran_low[LOW_TF32] ? r.low_rate[LOW_TF32] : -1.0,
                         r.ran_low[LOW_FP8] ? r.low_rate[LOW_FP8] : -1.0,
                         r.ran_low[LOW_I8] ? r.low_rate[LOW_I8] : -1.0,
-                        r.ran_low[LOW_I4] ? r.low_rate[LOW_I4] : -1.0);
+                        r.ran_low[LOW_I4] ? r.low_rate[LOW_I4] : -1.0,
+                        r.gfx_frames, r.gfx_fps, r.gfx_ms, r.gfx_w, r.gfx_h,
+                        r.gfx_passes, r.gfx_iters, r.gfx_gpix,
+                        r.gfx_verify_runs, r.gfx_verify_bad);
             }
             fclose(f);
             say("\nCSV written to %s\n", o.csv.c_str());
@@ -1650,6 +1843,23 @@ static void print_results(const std::vector<GpuResult> &rs, const Opt &o)
                 fprintf(f, "      \"tflops_fp8\": %.2f,\n", r.ran_low[LOW_FP8] ? r.low_rate[LOW_FP8] : -1.0);
                 fprintf(f, "      \"tops_int8\": %.2f,\n", r.ran_low[LOW_I8] ? r.low_rate[LOW_I8] : -1.0);
                 fprintf(f, "      \"tops_int4\": %.2f,\n", r.ran_low[LOW_I4] ? r.low_rate[LOW_I4] : -1.0);
+                fprintf(f, "      \"gfx_frames\": %llu,\n", r.gfx_frames);
+                fprintf(f, "      \"gfx_fps\": %.2f,\n", r.gfx_fps);
+                fprintf(f, "      \"gfx_frame_ms\": %.2f,\n", r.gfx_ms);
+                fprintf(f, "      \"gfx_resolution\": \"%dx%d\",\n", r.gfx_w, r.gfx_h);
+                fprintf(f, "      \"gfx_passes\": %d,\n", r.gfx_passes);
+                fprintf(f, "      \"gfx_iters\": %d,\n", r.gfx_iters);
+                fprintf(f, "      \"gfx_gpix_s\": %.2f,\n", r.gfx_gpix);
+                fprintf(f, "      \"gfx_verify_runs\": %lld,\n", r.gfx_verify_runs);
+                fprintf(f, "      \"gfx_verify_bad\": %lld,\n", r.gfx_verify_bad);
+                fprintf(f, "      \"gfx_adapter\": \"%s\",\n", r.gfx_adapter.c_str());
+                fprintf(f, "      \"gfx3d_companion\": %s,\n", r.comp3d ? "true" : "false");
+                fprintf(f, "      \"gfx3d_fps\": %.2f,\n", r.comp3d_fps);
+                fprintf(f, "      \"gfx3d_frame_ms\": %.2f,\n", r.comp3d_ms);
+                fprintf(f, "      \"gfx3d_gpix_s\": %.2f,\n", r.comp3d_gpix);
+                fprintf(f, "      \"gfx3d_passes\": %d,\n", r.comp3d_passes);
+                fprintf(f, "      \"gfx3d_iters\": %d,\n", r.comp3d_iters);
+                fprintf(f, "      \"gfx3d_verify_bad\": %lld,\n", r.comp3d_verify_bad);
                 fprintf(f, "      \"errors\": %lld,\n", r.err);
                 fprintf(f, "      \"peak_temp_c\": %.0f,\n", r.peak_temp);
                 fprintf(f, "      \"peak_power_w\": %.0f,\n", r.peak_power);
@@ -1684,11 +1894,14 @@ static void usage()
         "  --cli               run as the console tool instead of opening the window\n"
         "  -l, --list          list GPUs with temperature/power, then exit\n"
         "      --preflight     check driver / NVML / kernel images, then exit\n"
-        "      --mode M        stress (default) | memtest | fill | bench\n"
+        "      --mode M        stress (default) | memtest | fill | bench | gfx\n"
         "                        stress  = FMA + INT64 + bandwidth burn-in, CPU-verified\n"
         "                        memtest = VRAM cell test with classic patterns\n"
         "                        fill    = write-only VRAM saturation\n"
         "                        bench   = short run, reports peak numbers, no verification\n"
+        "                        gfx     = Direct3D 11 raster load. The only mode that\n"
+        "                                  moves Task Manager's \"3D\" engine: CUDA kernels\n"
+        "                                  are scheduled on the compute engine instead.\n"
         "  -t, --time N        duration in seconds, default 60; 0 = until Ctrl+C\n"
         "  -m, --mem P         percent of free VRAM to occupy, default 80\n"
         "  -g, --gpu N         only stress GPU N (default: all)\n"
@@ -1701,6 +1914,13 @@ static void usage()
         "      --no-fp64       never run FP64 (weak on gaming cards)\n"
         "      --no-lowp       skip the narrow formats (FP16 BF16 TF32 FP8 INT8 INT4)\n"
         "      --no-monitor    do not read temperature/power/clocks\n"
+        "      --gfx-res WxH   render target for --mode gfx, default 1920x1080\n"
+        "      --gfx-iters N   pixel-shader loop count, 0 = adaptive (default)\n"
+        "      --gfx-passes N  full-screen draws per frame, 0 = adaptive (default)\n"
+        "      --gfx-window    show the render target (default: offscreen, no window)\n"
+        "      --no-3d         stress mode: do not run the Direct3D companion load\n"
+        "                      (stress runs it by default so Task Manager's 3D graph\n"
+        "                       stays busy; --with-3d puts it back)\n"
         "      --selftest      3-second self test (kernels load, results correct)\n"
         "      --csv PATH      also write results as CSV\n"
         "      --json PATH     also write results as JSON\n"
@@ -1918,12 +2138,28 @@ int gpustress_cli_main(int argc, char **argv)
         else if (a == "--mode") {
             const char *m = need("--mode");
             if (strcmp(m, "stress") != 0 && strcmp(m, "memtest") != 0 &&
-                strcmp(m, "fill")   != 0 && strcmp(m, "bench")   != 0) {
-                printf("--mode expects stress | memtest | fill | bench, got '%s'\n", m);
+                strcmp(m, "fill")   != 0 && strcmp(m, "bench")   != 0 &&
+                strcmp(m, "gfx")    != 0) {
+                printf("--mode expects stress | memtest | fill | bench | gfx, got '%s'\n", m);
                 return 2;
             }
             o.mode = m;
         }
+        else if (a == "--gfx-res") {
+            const char *v = need("--gfx-res");
+            int w = 0, h = 0;
+            if (sscanf(v, "%dx%d", &w, &h) != 2 || w < 64 || h < 64 ||
+                w > 16384 || h > 16384) {
+                printf("--gfx-res expects WIDTHxHEIGHT with both in 64..16384, got '%s'\n", v);
+                return 2;
+            }
+            o.gfx_w = w; o.gfx_h = h;
+        }
+        else if (a == "--gfx-iters")  o.gfx_iters  = arg_int("--gfx-iters",  need("--gfx-iters"),  0, 4096);
+        else if (a == "--gfx-passes") o.gfx_passes = arg_int("--gfx-passes", need("--gfx-passes"), 0, 256);
+        else if (a == "--gfx-window") o.gfx_window = true;
+        else if (a == "--no-3d")      o.no_3d = true;
+        else if (a == "--with-3d")    o.no_3d = false;
         else if (a == "--csv")               o.csv       = need("--csv");
         else if (a == "--json")              o.json      = need("--json");
         else { printf("unknown option: %s (try -h)\n", a.c_str()); return 2; }
@@ -1979,6 +2215,14 @@ int gpustress_cli_main(int argc, char **argv)
             drv / 1000, (drv % 1000) / 10);
         if (o.selftest)
             say("self test: 3 seconds\n");
+        else if (o.mode == "gfx") {
+            if (o.time_sec == 0)
+                say("gfx: unlimited (Ctrl+C to stop); %dx%d render target; %zu GPU(s)\n",
+                    o.gfx_w, o.gfx_h, pick.size());
+            else
+                say("gfx: %d seconds; %dx%d render target; %zu GPU(s)\n",
+                    o.time_sec, o.gfx_w, o.gfx_h, pick.size());
+        }
         else if (o.time_sec == 0)
             say("%s: unlimited (Ctrl+C to stop); VRAM %d%%; %zu GPU(s)\n",
                 o.mode.c_str(), o.mem_pct, pick.size());
@@ -2011,3 +2255,13 @@ int gpustress_cli_main(int argc, char **argv)
     }
     return 0;
 }
+
+/* Linux / WSL: the console build has no GUI to host gpustress_cli_main(), so
+ * provide the process entry point here. On Windows gui.cpp's wWinMain() calls
+ * gpustress_cli_main() after seeing --cli. */
+#ifndef _WIN32
+int main(int argc, char **argv)
+{
+    return gpustress_cli_main(argc, argv);
+}
+#endif

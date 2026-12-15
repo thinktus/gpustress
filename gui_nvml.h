@@ -43,6 +43,8 @@ struct NvmlApi {
     int (*Fan)(nvmlDevice_t, unsigned *)        = nullptr;
     int (*PcieGen)(nvmlDevice_t, unsigned *)    = nullptr;
     int (*PcieWidth)(nvmlDevice_t, unsigned *)  = nullptr;
+    int (*PcieGenMax)(nvmlDevice_t, unsigned *) = nullptr;
+    int (*PcieWidthMax)(nvmlDevice_t, unsigned *) = nullptr;
     int (*EccTotal)(nvmlDevice_t, int, int, unsigned long long *) = nullptr;
     int (*Throttle)(nvmlDevice_t, unsigned long long *) = nullptr;
 };
@@ -105,6 +107,10 @@ inline bool nvml_open()
         nv_bind(a.lib, a.Fan,  "nvmlDeviceGetFanSpeed_v2");
     nv_bind(a.lib, a.PcieGen,   "nvmlDeviceGetCurrPcieLinkGeneration");
     nv_bind(a.lib, a.PcieWidth, "nvmlDeviceGetCurrPcieLinkWidth");
+    /* the negotiated link drops with ASPM when the card idles, so the panel shows
+     * both: what the link is doing right now and what the card is capable of */
+    nv_bind(a.lib, a.PcieGenMax,   "nvmlDeviceGetMaxPcieLinkGeneration");
+    nv_bind(a.lib, a.PcieWidthMax, "nvmlDeviceGetMaxPcieLinkWidth");
     nv_bind(a.lib, a.EccTotal,  "nvmlDeviceGetTotalEccErrors");
     nv_bind(a.lib, a.Throttle,  "nvmlDeviceGetCurrentClocksThrottleReasons");
 
@@ -130,6 +136,7 @@ struct CardMet {
     double clock = 0, clock_mem = 0;
     double fan = -1;
     int    pcie_gen = 0, pcie_width = 0;
+    int    pcie_gen_max = 0, pcie_width_max = 0;
     unsigned long long ecc_unc = 0;
     bool   has_ecc = false;
     bool   thr_thermal = false, thr_power = false;
@@ -146,6 +153,7 @@ struct Metrics {
     double clock_mem = 0;               /* MHz, max */
     double fan     = -1;                /* %, max; -1 = no sensor */
     int    pcie_gen = 0, pcie_width = 0;
+    int    pcie_gen_max = 0, pcie_width_max = 0;
     unsigned long long ecc_unc = 0;
     bool   has_ecc = false;
     unsigned long long thr_bits = 0;    /* OR over cards, this instant */
@@ -226,6 +234,14 @@ inline void nvml_snapshot(const int *idx, int n, Metrics &m)
         if (a.PcieWidth && a.PcieWidth(d, &v) == 0) {
             c.pcie_width = (int)v;
             if ((int)v > m.pcie_width) m.pcie_width = (int)v;
+        }
+        if (a.PcieGenMax && a.PcieGenMax(d, &v) == 0) {
+            c.pcie_gen_max = (int)v;
+            if ((int)v > m.pcie_gen_max) m.pcie_gen_max = (int)v;
+        }
+        if (a.PcieWidthMax && a.PcieWidthMax(d, &v) == 0) {
+            c.pcie_width_max = (int)v;
+            if ((int)v > m.pcie_width_max) m.pcie_width_max = (int)v;
         }
         unsigned long long e = 0;
         /* uncorrected, volatile counter: the one that means "data is being lost" */

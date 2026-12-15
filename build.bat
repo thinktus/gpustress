@@ -170,7 +170,7 @@ rem One binary, two faces: gui.cpp owns wWinMain, gpustress.cpp owns the console
 rem side and is reached through "--cli". Both objects are linked into a single
 rem WINDOWS-subsystem exe, so there is no second file to ship or to find.
 rem gpustress.res carries the icon (7 sizes) and the Explorer version block.
-cl /nologo /O2 /std:c++17 /EHsc /utf-8 /DUNICODE /D_UNICODE gui.cpp gpustress.cpp kernels_data.cpp gpustress.res ^
+cl /nologo /O2 /std:c++17 /EHsc /utf-8 /DUNICODE /D_UNICODE gui.cpp gpustress.cpp gfx3d.cpp kernels_data.cpp gpustress.res ^
    /link /SUBSYSTEM:WINDOWS /OUT:gpustress.exe
 if errorlevel 1 (
   echo [x] build failed, paste the errors above

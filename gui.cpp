@@ -197,7 +197,7 @@ static void ApplyTheme(int idx)
 
 /* ---------------- ids / kinds ---------------- */
 enum {
-    ID_MODE_STRESS = 101, ID_MODE_MEMTEST, ID_MODE_FILL, ID_MODE_BENCH,
+    ID_MODE_STRESS = 101, ID_MODE_MEMTEST, ID_MODE_FILL, ID_MODE_BENCH, ID_MODE_GFX,
     ID_DUR_1, ID_DUR_5, ID_DUR_10, ID_DUR_30, ID_DUR_60, ID_DUR_120, ID_DUR_4320,
     ID_START, ID_STOP, ID_PRECHECK, ID_EXPORT, ID_OPEN, ID_SHOT
 };
@@ -298,7 +298,7 @@ static bool       g_perfHave[PF_N] = { false };
 static RECT       g_rcPerf{0,0,0,0}, g_rcPerfCell[PF_N];
 static int        g_perfHover = -1;
 static bool       g_chkFp64Hover = false, g_chkPwrHover = false, g_chkLowpHover = false;
-static int        g_mode = 0;                /* 0 stress 1 memtest 2 fill 3 bench */
+static int        g_mode = 0;                /* 0 stress 1 memtest 2 fill 3 bench 4 gfx */
 static int        g_durMin = 10;
 static int        g_tempLimit = 85;
 static bool       g_powerWarn = false;        /* sustained power-cap alarm */
@@ -548,13 +548,14 @@ static bool IsDatacenterCard(const std::wstring &n)
 static const wchar_t *ModeName(int m)
 {
     static const wchar_t *z[] = { L"算力稳定性烤机", L"显存坏块寻址校验",
-                                  L"显存带宽填充测试", L"基准性能跑分（FP32）" };
-    return (m >= 0 && m < 4) ? z[m] : z[0];
+                                  L"显存带宽填充测试", L"基准性能跑分（FP32）",
+                                  L"3D 图形压力测试" };
+    return (m >= 0 && m < 5) ? z[m] : z[0];
 }
 static const wchar_t *ModeTag(int m)
 {
-    static const wchar_t *e[] = { L"stress", L"memtest", L"fill", L"bench" };
-    return (m >= 0 && m < 4) ? e[m] : e[0];
+    static const wchar_t *e[] = { L"stress", L"memtest", L"fill", L"bench", L"gfx" };
+    return (m >= 0 && m < 5) ? e[m] : e[0];
 }
 
 static const wchar_t *StateText(int st)
@@ -805,6 +806,7 @@ static bool IsProgressLine(const std::wstring &s)
     return s.find(L"f32 ") != std::wstring::npos ||
            s.find(L"lowp ") != std::wstring::npos ||
            s.find(L"memtest pass") != std::wstring::npos ||
+           s.find(L"gfx ") != std::wstring::npos ||
            s.find(L"fill ") != std::wstring::npos;
 }
 
@@ -1189,15 +1191,20 @@ static void StartRun(int mode, int seconds)
     }
 
     std::wstring cmd = L"\"" + exe + L"\" --cli";
-    cmd += Fmt(L" -t %d -m 80", seconds);
+    cmd += Fmt(L" -t %d", seconds);
+    /* the 3D mode is Direct3D only: no VRAM reservation and no CUDA loads */
+    const bool gfx = (mode == 4);
+    if (!gfx) cmd += L" -m 80";
     cmd += Fmt(L" --mode %s", ModeTag(mode));
     /* Nine switches, two ways to say them: keep the old familiar flags while the
      * selection is the usual one, fall back to --loads the moment it is not. */
-    if (g_f32ON && g_i64ON && g_loadMask == 0x3Fu) {
-        cmd += g_fp64 ? L" --fp64" : L" --no-fp64";
-        cmd += L" --lowp";
-    } else {
-        cmd += L" --loads " + LoadsList();
+    if (!gfx) {
+        if (g_f32ON && g_i64ON && g_loadMask == 0x3Fu) {
+            cmd += g_fp64 ? L" --fp64" : L" --no-fp64";
+            cmd += L" --lowp";
+        } else {
+            cmd += L" --loads " + LoadsList();
+        }
     }
     cmd += L" --json report.json --csv last.csv";
     /* a single card: pin it. all cards: let the tool take everything */
@@ -1385,7 +1392,7 @@ static std::wstring BuildReportCsv(const std::wstring &stamp, bool appendLedgerA
 
     const DevInfo &d = CurDev();
     Utf8Write(f, L"# 1 显卡基础信息\r\n");
-    Utf8Write(f, L"编号,型号,架构,SM数,显存GB,本次上限W,PCIe\r\n");
+    Utf8Write(f, L"编号,型号,架构,SM数,显存GB,本次上限W,PCIe当前/最大\r\n");
     /* one row per card that took part in the run, same set as "# 3 汇总结果".
      * A batch report must not describe N GPUs with the spec line of just one. */
     std::vector<int> reportIdx;
@@ -1401,16 +1408,19 @@ static std::wstring BuildReportCsv(const std::wstring &stamp, bool appendLedgerA
         if (!p) continue;
         double lim = 0;
         int gen = g_pcieGen, width = g_pcieWidth;
+        int genMax = g_met.pcie_gen_max, widthMax = g_met.pcie_width_max;
         if (i < g_met.gpu.size()) {
             const CardMet &c = g_met.gpu[i];
             lim = c.limit > 0 ? c.limit : c.def_limit;
             if (c.pcie_gen > 0)  { gen = c.pcie_gen; width = c.pcie_width; }
+            if (c.pcie_gen_max > 0) { genMax = c.pcie_gen_max; widthMax = c.pcie_width_max; }
         }
         if (lim <= 0) lim = g_met.limit;
+        std::wstring pcieCell = gen > 0 ? Fmt(L"Gen%d x%d", gen, width) : std::wstring(L"—");
+        if (genMax > 0) pcieCell += Fmt(L" / Gen%d x%d", genMax, widthMax);
         Utf8Write(f, Fmt(L"%d,\"%s\",%s,%d,%.1f,%.0f,%s\r\n",
                          p->idx, p->name.c_str(), ArchName(p->cc), p->sm,
-                         p->mb / 1024.0, lim,
-                         gen > 0 ? Fmt(L"Gen%d x%d", gen, width).c_str() : L"—"));
+                         p->mb / 1024.0, lim, pcieCell.c_str()));
     }
     Utf8Write(f, L"\r\n");
 
@@ -1464,12 +1474,17 @@ static std::wstring BuildReportJson()
     if (!f) return std::wstring();
 
     const DevInfo &d = CurDev();
+    std::wstring pcieMax = g_met.pcie_gen_max > 0
+                           ? Fmt(L"Gen%d x%d", g_met.pcie_gen_max, g_met.pcie_width_max)
+                           : std::wstring(L"—");
     Utf8Write(f, L"{\r\n");
     Utf8Write(f, Fmt(L"  \"device\": {\"index\": %d, \"name\": \"%s\", \"arch\": \"%s\", "
-                     L"\"sm\": %d, \"vram_gb\": %.1f, \"power_limit_w\": %.0f, \"pcie\": \"%s\"},\r\n",
+                     L"\"sm\": %d, \"vram_gb\": %.1f, \"power_limit_w\": %.0f, \"pcie\": \"%s\", "
+                     L"\"pcie_max\": \"%s\"},\r\n",
                      d.idx, d.name.c_str(), ArchName(d.cc), d.sm, d.mb / 1024.0, g_met.limit,
                      g_pcieGen > 0 ? Fmt(L"Gen%d x%d", g_pcieGen, g_pcieWidth).c_str()
-                                   : L"—"));
+                                   : L"—",
+                     pcieMax.c_str()));
     Utf8Write(f, Fmt(L"  \"config\": {\"mode\": \"%s\", \"seconds\": %d, \"fp64\": %s, \"lowp\": %s, \"loads\": \"%s\", "
                      L"\"temp_limit_c\": %d, \"power_warn\": %s},\r\n",
                      ModeTag(g_cfgMode), g_cfgSec, g_cfgFp64 ? L"true" : L"false",
@@ -1650,12 +1665,13 @@ static void Layout()
     g_cardModeTop = y;
     int mh = S(30), mgap = S(3);
     int my = y + S(28);
-    static const wchar_t *mlab[4] = { L"算力稳定性烤机（附带校验）", L"显存坏块寻址校验",
-                                      L"显存带宽填充测试", L"基准性能跑分（FP32）" };
-    for (int i = 0; i < 4; ++i)
+    static const wchar_t *mlab[5] = { L"算力稳定性烤机（附带校验）", L"显存坏块寻址校验",
+                                      L"显存带宽填充测试", L"基准性能跑分（FP32）",
+                                      L"3D 图形压力测试（Direct3D）" };
+    for (int i = 0; i < 5; ++i)
         AddBtn(mlab[i], ID_MODE_STRESS + i, BTN_MODE, x0 + pad, my + i * (mh + mgap),
                innerW, mh);
-    y = my + 4 * mh + 3 * mgap + S(10);
+    y = my + 5 * mh + 4 * mgap + S(10);
 
     /* ---- 2 duration ---- */
     g_cardDurTop = y;
@@ -1866,7 +1882,7 @@ static void Layout()
 
     /* selection flags */
     for (auto &b : g_btns) {
-        if (b.id >= ID_MODE_STRESS && b.id <= ID_MODE_BENCH)
+        if (b.id >= ID_MODE_STRESS && b.id <= ID_MODE_GFX)
             b.selected = (b.id - ID_MODE_STRESS == g_mode);
         else if (b.id >= ID_DUR_1 && b.id <= ID_DUR_4320) {
             int k = b.id - ID_DUR_1;
@@ -2587,6 +2603,8 @@ static void PaintAll(HDC target)
         std::wstring cmem = g_met.clock_mem > 0 ? Fmt(L"%.0f MHz", g_met.clock_mem) : L"—";
         std::wstring pcie = g_met.pcie_gen > 0
                             ? Fmt(L"Gen%d x%d", g_met.pcie_gen, g_met.pcie_width) : L"—";
+        if (g_met.pcie_gen_max > 0)
+            pcie += Fmt(L" / Gen%d x%d", g_met.pcie_gen_max, g_met.pcie_width_max);
         std::wstring fan = g_met.fan >= 0 ? Fmt(L"%.0f %%", g_met.fan) : L"无传感器";
         std::wstring ecc = g_met.has_ecc
                            ? (g_met.ecc_unc ? Fmt(L"%llu 错误", g_met.ecc_unc) : std::wstring(L"0"))
@@ -2601,7 +2619,7 @@ static void PaintAll(HDC target)
         Cell(dc, x + sw,     y, sw, L"GPU 核心频率", csm, C_TXT);
         Cell(dc, x + sw * 2, y, sw, L"显存频率", cmem, C_TXT);
         y += S(40);
-        Cell(dc, x,          y, sw, L"PCIe 链路", pcie, C_TXT);
+        Cell(dc, x,          y, sw, L"PCIe 链路 当前/最大", pcie, C_TXT);
         Cell(dc, x + sw,     y, sw, L"风扇转速", fan,
              g_met.fan < 0 ? C_SUB : C_TXT);
         Cell(dc, x + sw * 2, y, sw, L"ECC 状态", ecc,
@@ -3380,10 +3398,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         Button *b = HitTest(pt);
         if (b && b->enabled) {
-            if (b->id >= ID_MODE_STRESS && b->id <= ID_MODE_BENCH) {
+            if (b->id >= ID_MODE_STRESS && b->id <= ID_MODE_GFX) {
                 g_mode = b->id - ID_MODE_STRESS;
                 for (auto &x : g_btns)
-                    if (x.id >= ID_MODE_STRESS && x.id <= ID_MODE_BENCH)
+                    if (x.id >= ID_MODE_STRESS && x.id <= ID_MODE_GFX)
                         x.selected = (x.id == b->id);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -3576,13 +3594,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             static ULONGLONG lastSnap = 0;
             if (GetTickCount64() - lastSnap >= 30000) {
                 lastSnap = GetTickCount64();
+                std::wstring pcieNow = m.pcie_gen > 0
+                                       ? Fmt(L"Gen%d x%d", m.pcie_gen, m.pcie_width) : L"—";
+                if (m.pcie_gen_max > 0)
+                    pcieNow += Fmt(L"（最大 Gen%d x%d）", m.pcie_gen_max, m.pcie_width_max);
                 LogLine(Fmt(L"[监控] 温度 %.0f ℃ · 功耗 %.0f/%.0f W · 占用 %.0f%% · "
                             L"显存 %.1f/%.0f GB · 核心 %.0f MHz · 显存 %.0f MHz · 风扇 %s · "
-                            L"%s · ECC %s · 降频 %s",
+                            L"PCIe %s · ECC %s · 降频 %s",
                             m.temp, m.power, m.limit, m.util, m.vram_used, m.vram_total,
                             m.clock, m.clock_mem,
                             m.fan >= 0 ? Fmt(L"%.0f%%", m.fan).c_str() : L"—",
-                            m.pcie_gen > 0 ? Fmt(L"Gen%d x%d", m.pcie_gen, m.pcie_width).c_str() : L"—",
+                            pcieNow.c_str(),
                             m.has_ecc ? Fmt(L"%llu", m.ecc_unc).c_str() : L"—",
                             m.thr_thermal ? L"热降频" : (m.thr_power ? L"功耗墙" : L"无")), LK_META);
             }
